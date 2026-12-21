@@ -145,8 +145,8 @@ function otsu(gray) {
   return thr;
 }
 
-// بيصوّر منطقة معينة من الفيديو ويكبّرها ويحوّلها أبيض وأسود
-function cropTo(x, y, w, h, targetW) {
+// بيصوّر منطقة من الفيديو، يكبّرها، يحوّلها رمادي ويزوّد الحدّة
+function cropTo(x, y, w, h, targetW, sharpenIt) {
   const scale = Math.min(4, Math.max(1, targetW / w));
   canvas.width = Math.round(w * scale);
   canvas.height = Math.round(h * scale);
@@ -154,17 +154,37 @@ function cropTo(x, y, w, h, targetW) {
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(v, x, y, w, h, 0, 0, canvas.width, canvas.height);
-  return ctx;
-}
-
-function binarize(ctx) {
-  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const d = img.data, n = canvas.width * canvas.height;
-  const gray = new Uint8Array(n);
+  const W = canvas.width, H = canvas.height;
+  const img = ctx.getImageData(0, 0, W, H);
+  const d = img.data;
+  const gray = new Uint8Array(W * H);
   for (let i = 0, j = 0; i < d.length; i += 4, j++) {
     gray[j] = (0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]) | 0;
   }
+  const out = sharpenIt ? new Uint8Array(W * H) : gray;
+  if (sharpenIt) {
+    const k = [0, -1, 0, -1, 5, -1, 0, -1, 0];
+    for (let y2 = 0; y2 < H; y2++) {
+      for (let x2 = 0; x2 < W; x2++) {
+        let acc = 0;
+        for (let ky = -1; ky <= 1; ky++) {
+          const yy = Math.min(H - 1, Math.max(0, y2 + ky));
+          for (let kx = -1; kx <= 1; kx++) {
+            const xx = Math.min(W - 1, Math.max(0, x2 + kx));
+            acc += gray[yy * W + xx] * k[(ky + 1) * 3 + (kx + 1)];
+          }
+        }
+        out[y2 * W + x2] = acc < 0 ? 0 : (acc > 255 ? 255 : acc);
+      }
+    }
+  }
+  return { ctx, gray: out, W, H };
+}
+
+function applyBinary(ctx, gray) {
   const thr = otsu(gray);
+  const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const d = img.data;
   for (let i = 0, j = 0; i < d.length; i += 4, j++) {
     const v2 = gray[j] > thr ? 255 : 0;
     d[i] = d[i + 1] = d[i + 2] = v2;
@@ -172,45 +192,71 @@ function binarize(ctx) {
   ctx.putImageData(img, 0, 0);
 }
 
+function normDigits(t) {
+  t = t.replace(/[OoQq]/g, '0').replace(/[Iil|]/g, '1').replace(/[Zz]/g, '2')
+       .replace(/[Ss]/g, '5').replace(/[Gg]/g, '6').replace(/[Bb]/g, '8');
+  let out = '';
+  for (const ch of t) out += (ch >= '0' && ch <= '9') ? ch : ' ';
+  return out;
+}
+
+// بنجمّع كلمات Tesseract في سطور ونختار السطر اللي فيه رقم كارت (١٣-١٧ رقم) وأكبر خط
+function bestFromData(data) {
+  const words = (data.words || []).filter(w => w && w.text && w.text.trim());
+  const lines = [];
+  for (const w of words.slice().sort((a, b) => a.bbox.y0 - b.bbox.y0)) {
+    const h = w.bbox.y1 - w.bbox.y0;
+    const cy = (w.bbox.y0 + w.bbox.y1) / 2;
+    let line = lines.find(l => Math.abs(l.cy - cy) < Math.max(h, l.h) * 0.6);
+    if (!line) { line = { cy, h, ws: [] }; lines.push(line); }
+    line.ws.push(w);
+    line.h = Math.max(line.h, h);
+  }
+  const pref = { 16: 100, 15: 90, 14: 80, 17: 70, 13: 60 };
+  const cands = [];
+  for (const l of lines) {
+    l.ws.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+    const digits = normDigits(l.ws.map(w => w.text).join(' ')).replace(/ /g, '');
+    if (digits.length >= 13 && digits.length <= 17) {
+      cands.push({ code: digits, score: (pref[digits.length] || 0) * 10000 + l.h });
+    }
+  }
+  if (!cands.length) {
+    const all = normDigits(data.text || '').replace(/\s+/g, ' ');
+    const re = /\d(?: ?\d){12,16}/g;
+    let m;
+    while ((m = re.exec(all)) !== null) {
+      const dg = m[0].replace(/ /g, '');
+      if (dg.length >= 13 && dg.length <= 17) cands.push({ code: dg, score: (pref[dg.length] || 0) * 10000 });
+    }
+  }
+  cands.sort((a, b) => b.score - a.score);
+  return cands.length ? cands[0].code : null;
+}
+
 // منطقة الإطار كما تظهر على الشاشة → إحداثيات الفيديو
-function frameRegion() {
+function frameRegion(margin) {
   const r = visibleRect();
   const fw = r.elW * 0.86, fh = fw / 2.4;
   const fx = (r.elW - fw) / 2, fy = (r.elH - fh) / 2;
   const kx = r.sw / r.elW, ky = r.sh / r.elH;
-  const m = 0.10; // هامش حوالين الإطار
-  const x = r.sx + fx * kx - fw * kx * m;
-  const y = r.sy + fy * ky - fh * ky * m;
-  const w = fw * kx * (1 + 2 * m);
-  const h = fh * ky * (1 + 2 * m);
-  return { x, y, w, h };
+  const m = margin;
+  return {
+    x: r.sx + fx * kx - fw * kx * m,
+    y: r.sy + fy * ky - fh * ky * m,
+    w: fw * kx * (1 + 2 * m),
+    h: fh * ky * (1 + 2 * m)
+  };
 }
 
-async function readOnce(box, binary) {
-  const ctx = cropTo(box.x, box.y, box.w, box.h, 1400);
-  if (binary) binarize(ctx);
+async function readRegion(box, binary) {
+  const { ctx, gray } = cropTo(box.x, box.y, box.w, box.h, 1600, true);
+  if (binary) applyBinary(ctx, gray);
   const res = await Tesseract.recognize(canvas, 'eng', {
     tessedit_char_whitelist: '0123456789',
-    tessedit_pageseg_mode: binary ? '7' : '6'
+    tessedit_pageseg_mode: '6'
   });
-  return res.data.text || '';
-}
-
-function pickCode(text) {
-  const norm = text.replace(/[OoQq]/g,'0').replace(/[Iil|]/g,'1').replace(/[Zz]/g,'2')
-                   .replace(/[Ss]/g,'5').replace(/[Gg]/g,'6').replace(/[Bb]/g,'8')
-                   .replace(/[^0-9]/g,' ').replace(/\s+/g,' ');
-  const cands = [];
-  const re = /\d(?: ?\d){12,16}/g;
-  let m;
-  while ((m = re.exec(norm)) !== null) {
-    const digits = m[0].replace(/ /g,'');
-    if (digits.length >= 13 && digits.length <= 17) cands.push(digits);
-  }
-  if (!cands.length) return null;
-  const pref = {16:100,15:90,14:80,17:70,13:60};
-  cands.sort((a,b) => (pref[b.length]||0) - (pref[a.length]||0));
-  return cands[0];
+  return res.data;
 }
 
 snap.onclick = async () => {
@@ -219,20 +265,17 @@ snap.onclick = async () => {
   statusEl.textContent = 'بقرأ الرقم...';
   let code = null;
   try {
-    const box = frameRegion();
-    // 1) الإطار نفسه، أبيض وأسود
-    code = pickCode(await readOnce(box, true));
-    // 2) لو مفيش، الإطار بالرمادي
-    if (!code) code = pickCode(await readOnce(box, false));
-    // 3) آخر محاولة: الشاشة كلها أبيض وأسود
+    const box = frameRegion(0.04);
+    code = bestFromData(await readRegion(box, false));
+    if (!code) code = bestFromData(await readRegion(frameRegion(0.12), true));
     if (!code) {
       const r = visibleRect();
-      code = pickCode(await readOnce({ x: r.sx, y: r.sy, w: r.sw, h: r.sh }, true));
+      code = bestFromData(await readRegion({ x: r.sx, y: r.sy, w: r.sw, h: r.sh }, false));
     }
   } catch (e) { code = null; }
   busy = false;
   if (!code) {
-    statusEl.textContent = 'مقدرتش أقرأ الرقم. قرّب الكارت جوّه الإطار أو اضغط ⚡ وحاول تاني.';
+    statusEl.textContent = 'مقدرتش أقرأ الرقم. خلّي سطر الأرقام جوّه الإطار وقرّب الكارت شوية.';
     setTimeout(() => statusEl.textContent = '', 5000);
   } else {
     statusEl.textContent = '';
